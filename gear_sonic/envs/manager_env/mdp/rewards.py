@@ -131,7 +131,7 @@ def upright_penalty(
     total_penalty = torch.zeros(env.num_envs, device=env.device)
     for name in body_names:
         body_idx = robot.body_names.index(name)
-        body_quat = asset_tensor(robot, "body_quat_w")[:, body_idx]
+        body_quat = asset_tensor(robot, "body_quat_w", index=(slice(None), body_idx))
         g_local = quat_apply(quat_inv(body_quat), command.down_dir)
         total_penalty += g_local[:, 0] ** 2 + g_local[:, 1] ** 2
 

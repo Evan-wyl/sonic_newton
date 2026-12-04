@@ -21,12 +21,11 @@ arrays pre-sliced to the tracked bodies) and term inventory:
   targets (yaw-only XYZW delta, see :func:`_delta_ori_xyzw`) and the
   vr/reward-point offset positions into persistent buffers consumed by the
   Stage-3c obs/reward/termination kernels;
-* the multi-future / SMPL tokenizer sources are too entangled with the
-  scrambled cat/reshape layouts the trained model expects (e.g.
-  ``command_multi_future = cat([jpos, jvel]).view(N, F, -1)``) to port
-  bit-exactly as kernels -- they stay torch but run ONCE per step here,
-  copied into persistent buffers that the obs terms read with pure copy
-  kernels (capturable; no per-term property chains).
+* ``_future_root_orientation_kernel`` writes the G1 and SMPL future-root
+  6D features directly into persistent observation buffers. Reference frame
+  selection, SMPL pose preprocessing and the remaining tokenizer sources
+  run in Torch once per step. The obs terms read the resulting buffers
+  with copy kernels.
 
 Motion-end overflow (``time_steps + start >= total``) is detected from a
 host-side numpy mirror -- the device tensors only change in the in-place
@@ -42,8 +41,8 @@ Parity notes (verified against the torch command path):
 * ``future_motion_ids`` / ``smpl_future_motion_ids`` are REASSIGNED by the
   base ``_resample_command`` at every resample (freshly allocated), so any
   cached int64 device copies of them must refresh unconditionally -- see
-  :meth:`_sync_host_mirror`; the multi-future fills go through the base
-  properties (which clamp time steps) verbatim;
+  :meth:`_sync_host_mirror`; the multi-future fills still use the base
+  time-step properties for clamping;
 * this copy keeps the existing WXYZ motion-library and Torch command contract.
   Reference quaternions are converted into XYZW buffers for Warp kernels;
   inherited Torch properties read WXYZ mirrors of the kernel outputs.
@@ -133,6 +132,53 @@ def _xyzw_to_wxyz2d(src: wp.array(dtype=wp.float32, ndim=2), dst: wp.array(dtype
 def _motion_quat_xyzw(m_quat: wp.array(dtype=wp.float32, ndim=3), row: int, body: int) -> wp.vec4f:
     """Read this repository's WXYZ motion library in Lab/Warp XYZW order."""
     return wp.vec4f(m_quat[row, body, 1], m_quat[row, body, 2], m_quat[row, body, 3], m_quat[row, body, 0])
+
+
+@wp.func
+def _write_relative_orientation_6d(
+    out: wp.array(dtype=wp.float32, ndim=2), env: int, frame: int, q: wp.vec4f
+):
+    # Match matrix_from_quat(q)[..., :2].reshape(N, -1), including
+    # normalization by the squared norm of the relative quaternion.
+    x, y, z, w = q[0], q[1], q[2], q[3]
+    two_s = 2.0 / wp.dot(q, q)
+    col = frame * 6
+    out[env, col] = 1.0 - two_s * (y * y + z * z)
+    out[env, col + 1] = two_s * (x * y - z * w)
+    out[env, col + 2] = two_s * (x * y + z * w)
+    out[env, col + 3] = 1.0 - two_s * (x * x + z * z)
+    out[env, col + 4] = two_s * (x * z - y * w)
+    out[env, col + 5] = two_s * (y * z + x * w)
+
+
+@wp.kernel
+def _future_root_orientation_kernel(
+    anchor_xyzw: wp.array(dtype=wp.float32, ndim=2),
+    g1_wxyz: wp.array(dtype=wp.float32, ndim=3),
+    smpl_wxyz: wp.array(dtype=wp.float32, ndim=3),
+    g1_local: wp.array(dtype=wp.float32, ndim=2),
+    g1_heading: wp.array(dtype=wp.float32, ndim=2),
+    smpl_local: wp.array(dtype=wp.float32, ndim=2),
+    smpl_heading: wp.array(dtype=wp.float32, ndim=2),
+):
+    env, frame = wp.tid()
+    anchor = wp.vec4f(anchor_xyzw[env, 0], anchor_xyzw[env, 1], anchor_xyzw[env, 2], anchor_xyzw[env, 3])
+    inverse_anchor = quat_conj_xyzw(anchor) / wp.max(wp.dot(anchor, anchor), 1.0e-9)
+
+    # Match get_heading_q: project onto the Z twist, then normalize and invert.
+    z, w = anchor[2], anchor[3]
+    heading = wp.vec4f(0.0, 0.0, z, w) / wp.max(wp.sqrt(z * z + w * w), 1.0e-9)
+    inverse_heading = quat_conj_xyzw(heading) / wp.max(wp.dot(heading, heading), 1.0e-9)
+
+    if frame < g1_wxyz.shape[1]:
+        ref = _motion_quat_xyzw(g1_wxyz, env, frame)
+        _write_relative_orientation_6d(g1_local, env, frame, quat_mul_xyzw(inverse_anchor, ref))
+        _write_relative_orientation_6d(g1_heading, env, frame, quat_mul_xyzw(inverse_heading, ref))
+    else:
+        smpl_frame = frame - g1_wxyz.shape[1]
+        ref = _motion_quat_xyzw(smpl_wxyz, env, smpl_frame)
+        _write_relative_orientation_6d(smpl_local, env, smpl_frame, quat_mul_xyzw(inverse_anchor, ref))
+        _write_relative_orientation_6d(smpl_heading, env, smpl_frame, quat_mul_xyzw(inverse_heading, ref))
 
 
 @wp.kernel
@@ -299,6 +345,10 @@ def _reference_kernel(
     r_reward_pos: wp.array(dtype=wp.float32, ndim=3),
     rel_pos: wp.array(dtype=wp.float32, ndim=3),
     rel_quat: wp.array(dtype=wp.float32, ndim=3),
+    anchor_quat_wxyz: wp.array(dtype=wp.float32, ndim=2),
+    body_quat_wxyz: wp.array(dtype=wp.float32, ndim=3),
+    vr_quat_wxyz: wp.array(dtype=wp.float32, ndim=3),
+    rel_quat_wxyz: wp.array(dtype=wp.float32, ndim=3),
 ):
     i = wp.tid()
     row = int(ts[i] + motion_start[i] + length_starts[int(motion_ids[i])])
@@ -322,11 +372,15 @@ def _reference_kernel(
     anchor_pos[i, 0] = a_px
     anchor_pos[i, 1] = a_py
     anchor_pos[i, 2] = a_pz
-    anchor_quat[i, 0] = m_quat[row, anchor_mcol, 1]
-    anchor_quat[i, 1] = m_quat[row, anchor_mcol, 2]
-    anchor_quat[i, 2] = m_quat[row, anchor_mcol, 3]
-    anchor_quat[i, 3] = m_quat[row, anchor_mcol, 0]
-    q_a = wp.vec4f(anchor_quat[i, 0], anchor_quat[i, 1], anchor_quat[i, 2], anchor_quat[i, 3])
+    q_a = _motion_quat_xyzw(m_quat, row, anchor_mcol)
+    anchor_quat[i, 0] = q_a[0]
+    anchor_quat[i, 1] = q_a[1]
+    anchor_quat[i, 2] = q_a[2]
+    anchor_quat[i, 3] = q_a[3]
+    anchor_quat_wxyz[i, 0] = q_a[3]
+    anchor_quat_wxyz[i, 1] = q_a[0]
+    anchor_quat_wxyz[i, 2] = q_a[1]
+    anchor_quat_wxyz[i, 3] = q_a[2]
     for k in range(3):
         anchor_lin[i, k] = m_lin[row, anchor_mcol, k]
         anchor_ang[i, k] = m_ang[row, anchor_mcol, k]
@@ -355,10 +409,15 @@ def _reference_kernel(
         body_pos[i, b, 0] = m_pos[row, b, 0] + ox
         body_pos[i, b, 1] = m_pos[row, b, 1] + oy
         body_pos[i, b, 2] = m_pos[row, b, 2] + oz
-        body_quat[i, b, 0] = m_quat[row, b, 1]
-        body_quat[i, b, 1] = m_quat[row, b, 2]
-        body_quat[i, b, 2] = m_quat[row, b, 3]
-        body_quat[i, b, 3] = m_quat[row, b, 0]
+        q_b = _motion_quat_xyzw(m_quat, row, b)
+        body_quat[i, b, 0] = q_b[0]
+        body_quat[i, b, 1] = q_b[1]
+        body_quat[i, b, 2] = q_b[2]
+        body_quat[i, b, 3] = q_b[3]
+        body_quat_wxyz[i, b, 0] = q_b[3]
+        body_quat_wxyz[i, b, 1] = q_b[0]
+        body_quat_wxyz[i, b, 2] = q_b[1]
+        body_quat_wxyz[i, b, 3] = q_b[2]
         for k in range(3):
             body_lin[i, b, k] = m_lin[row, b, k]
             body_ang[i, b, k] = m_ang[row, b, k]
@@ -374,12 +433,15 @@ def _reference_kernel(
             r_body_lin[i, b, k] = r_lin[i, col, k]
             r_body_ang[i, b, k] = r_ang[i, col, k]
 
-        q_b = _motion_quat_xyzw(m_quat, row, b)
         q_rel = quat_mul_xyzw(delta_ori, q_b)
         rel_quat[i, b, 0] = q_rel[0]
         rel_quat[i, b, 1] = q_rel[1]
         rel_quat[i, b, 2] = q_rel[2]
         rel_quat[i, b, 3] = q_rel[3]
+        rel_quat_wxyz[i, b, 0] = q_rel[3]
+        rel_quat_wxyz[i, b, 1] = q_rel[0]
+        rel_quat_wxyz[i, b, 2] = q_rel[1]
+        rel_quat_wxyz[i, b, 3] = q_rel[2]
 
         v = wp.vec3f(
             m_pos[row, b, 0] + ox - a_px,
@@ -396,17 +458,22 @@ def _reference_kernel(
     for k in range(num_vr):
         mc = vr_mcols[k]
         rc = vr_rcols[k]
+        q_vr = _motion_quat_xyzw(m_quat, row, mc)
         off = quat_rotate_xyzw(
-            _motion_quat_xyzw(m_quat, row, mc),
+            q_vr,
             wp.vec3f(vr_offsets[k, 0], vr_offsets[k, 1], vr_offsets[k, 2]),
         )
         vr_pos[i, k, 0] = m_pos[row, mc, 0] + ox + off[0]
         vr_pos[i, k, 1] = m_pos[row, mc, 1] + oy + off[1]
         vr_pos[i, k, 2] = m_pos[row, mc, 2] + oz + off[2]
-        vr_quat[i, k, 0] = m_quat[row, mc, 1]
-        vr_quat[i, k, 1] = m_quat[row, mc, 2]
-        vr_quat[i, k, 2] = m_quat[row, mc, 3]
-        vr_quat[i, k, 3] = m_quat[row, mc, 0]
+        vr_quat[i, k, 0] = q_vr[0]
+        vr_quat[i, k, 1] = q_vr[1]
+        vr_quat[i, k, 2] = q_vr[2]
+        vr_quat[i, k, 3] = q_vr[3]
+        vr_quat_wxyz[i, k, 0] = q_vr[3]
+        vr_quat_wxyz[i, k, 1] = q_vr[0]
+        vr_quat_wxyz[i, k, 2] = q_vr[1]
+        vr_quat_wxyz[i, k, 3] = q_vr[2]
 
         q_rb = wp.vec4f(r_quat[i, rc, 0], r_quat[i, rc, 1], r_quat[i, rc, 2], r_quat[i, rc, 3])
         roff = quat_rotate_xyzw(
@@ -518,12 +585,21 @@ class TrackingCommandWarp(TrackingCommand):
         self.wp_body_pos_rel_w = wp.from_torch(self._body_pos_relative_w_buf)
         self.wp_body_quat_rel_w = wp.from_torch(self._body_quat_relative_w_buf)
 
-        # Warp computes in Lab's XYZW order; inherited Torch command properties
-        # must continue exposing SONIC's WXYZ order to bridged task terms.
+        # The reference kernel also writes WXYZ for the inherited Torch readers.
+        self._legacy_anchor_quat_w = torch.zeros_like(self._anchor_quat_w)
+        self._legacy_body_quat_w = torch.zeros_like(self._body_quat_w)
+        self._legacy_vr_3point_body_quat_w = torch.zeros_like(self._vr_3point_body_quat_w)
+        self._legacy_body_quat_relative_w_buf = torch.zeros_like(self._body_quat_relative_w_buf)
+        self._wp_anchor_quat_wxyz = wp.from_torch(self._legacy_anchor_quat_w)
+        self._wp_body_quat_wxyz = wp.from_torch(self._legacy_body_quat_w)
+        self._wp_vr_quat_wxyz = wp.from_torch(self._legacy_vr_3point_body_quat_w)
+        self._wp_rel_quat_wxyz = wp.from_torch(self._legacy_body_quat_relative_w_buf)
+
+        # Optional robot snapshots. Torch getters currently read live robot state.
         self._legacy_quat_views = []
         for name in (
-            "_anchor_quat_w", "_body_quat_w", "_vr_3point_body_quat_w",
-            "_robot_anchor_quat_w", "_robot_body_quat_w", "_body_quat_relative_w_buf",
+            # "_robot_anchor_quat_w",
+            # "_robot_body_quat_w",
         ):
             source = getattr(self, name)
             legacy = torch.zeros_like(source)
@@ -619,7 +695,7 @@ class TrackingCommandWarp(TrackingCommand):
             )
         self._wp_metrics = tuple(wp.from_torch(self.metrics[key]) for key in metric_keys)
 
-        # -- torch-computed copy sources (tokenizer/critic), filled once per step.
+        # -- observation copy sources (tokenizer/critic), filled once per step.
         #    Allocated from a one-time base-property call so shapes always match
         #    the shipped layouts (incl. the scrambled command_multi_future cat).
         self._copy_buffers: dict[str, torch.Tensor] = {}
@@ -657,6 +733,13 @@ class TrackingCommandWarp(TrackingCommand):
             buf.copy_(local)
             self._copy_smpl_joints_multi_future_local = buf
             self._copy_buffers["copy_smpl_joints_multi_future_local"] = buf
+
+        self._wp_future_root_orientation = (
+            wp.from_torch(self._copy_root_rot_dif_l_multi_future),
+            wp.from_torch(self._copy_root_rot_dif_heading_multi_future),
+            wp.from_torch(self._copy_smpl_root_quat_w_dif_l_multi_future),
+            wp.from_torch(self._copy_smpl_root_quat_w_dif_heading_multi_future),
+        )
 
         # per-buffer future-frame counts (torch non_flatten semantics: the
         # terms reshape the flat row to (N, frames, width)) for the obs
@@ -984,6 +1067,10 @@ class TrackingCommandWarp(TrackingCommand):
                 self.wp_robot_reward_point_body_pos_w,
                 self.wp_body_pos_rel_w,
                 self.wp_body_quat_rel_w,
+                self._wp_anchor_quat_wxyz,
+                self._wp_body_quat_wxyz,
+                self._wp_vr_quat_wxyz,
+                self._wp_rel_quat_wxyz,
             ],
             device=self.device,
         )
@@ -994,13 +1081,26 @@ class TrackingCommandWarp(TrackingCommand):
                 wp.launch(kernel=_xyzw_to_wxyz2d, dim=shape[0], inputs=[source, legacy], device=self.device)
 
     def _fill_persistent(self):
-        """Reference kernel + EMA + the once-per-step torch copy-source fills."""
+        """Refresh reference and observation buffers for the current step."""
         self._launch_reference_update()
         # base EMA: 0.1 * anchor_z + 0.9 * prev (anchor read post-advance, i.e.
         # the buffer just filled by the kernel)
         self._running_ref_root_height.lerp_(self._anchor_pos_w[:, 2], 0.1)
         with torch.no_grad():
             N = self.num_envs
+            # Read the live XYZW anchor, including any reset within this step.
+            anchor_quat = as_torch(self.robot.data.body_quat_w)[:, self._anchor_rcol]
+            root_quat = self.motion_lib.get_root_quat_w(
+                self.future_motion_ids, self.future_time_steps
+            ).view(N, self.num_future_frames, 4)
+            smpl_root_quat = self.smpl_root_quat_w_multi_future
+            wp.launch(
+                kernel=_future_root_orientation_kernel,
+                dim=(N, self.num_future_frames + self.smpl_num_future_frames),
+                inputs=[wp.from_torch(anchor_quat), wp.from_torch(root_quat), wp.from_torch(smpl_root_quat)],
+                outputs=self._wp_future_root_orientation,
+                device=self.device,
+            )
             self._copy_command_z.copy_(self.command_z.reshape(N, -1))
             self._copy_command_z_multi_future.copy_(
                 self.command_z_multi_future.reshape(N, -1)
@@ -1008,26 +1108,14 @@ class TrackingCommandWarp(TrackingCommand):
             self._copy_command_multi_future.copy_(
                 self.command_multi_future.reshape(N, -1)
             )
-            self._copy_root_rot_dif_l_multi_future.copy_(
-                self.root_rot_dif_l_multi_future.reshape(N, -1)
-            )
-            self._copy_root_rot_dif_heading_multi_future.copy_(
-                self.root_rot_dif_heading_multi_future.reshape(N, -1)
-            )
             self._copy_command_multi_future_lower_body.copy_(
                 self.command_multi_future_lower_body.reshape(N, -1)
             )
             self._copy_joint_pos_multi_future_for_smpl.copy_(
                 self.joint_pos_multi_future_for_smpl.reshape(N, -1)
             )
-            self._copy_smpl_root_quat_w_dif_l_multi_future.copy_(
-                self.smpl_root_quat_w_dif_l_multi_future.reshape(N, -1)
-            )
-            self._copy_smpl_root_quat_w_dif_heading_multi_future.copy_(
-                self.smpl_root_quat_w_dif_heading_multi_future.reshape(N, -1)
-            )
             ref_joints = self.smpl_joints_multi_future
-            ref_roots = self.smpl_root_quat_w_multi_future.unsqueeze(-2).repeat(
+            ref_roots = smpl_root_quat.unsqueeze(-2).repeat(
                 1, 1, ref_joints.shape[-2], 1
             )
             local = quat_apply(quat_inv(ref_roots), ref_joints).reshape(N, -1)

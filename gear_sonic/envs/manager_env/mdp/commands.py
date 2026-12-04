@@ -1364,24 +1364,9 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, smpl_num_future_frames * 6)``.
         """
-        smpl_pose = self.motion_lib.get_smpl_pose(
-            self.smpl_future_motion_ids, self.smpl_future_time_steps
+        return self._relative_root_orientation_6d(
+            self.smpl_root_quat_w_multi_future, quat_inv(self.robot_anchor_quat_w)
         )
-        root_quat = torch_transform.angle_axis_to_quaternion(smpl_pose[..., :3]).view(-1, 4)
-        if self.motion_lib.smpl_y_up:
-            root_quat = self.smpl_root_ytoz_up(root_quat)
-        root_quat = rotations.remove_smpl_base_rot(root_quat, w_last=False)
-        root_rot_dif = quat_mul(
-            quat_inv(
-                self.robot_anchor_quat_w.view(self.num_envs, 1, 4).repeat(
-                    1, self.smpl_num_future_frames, 1
-                )
-            ),
-            root_quat.view(self.num_envs, self.smpl_num_future_frames, 4),
-        )
-        mat = matrix_from_quat(root_rot_dif)
-        root_rot_dif_l_mat = mat[..., :2].reshape(mat.shape[0], -1)
-        return root_rot_dif_l_mat
 
     @property
     def smpl_root_quat_w_dif_refheading_multi_future(self) -> torch.Tensor:
@@ -1425,23 +1410,9 @@ class TrackingCommand(CommandTerm):
             torch.Tensor: 6D rotation matrix representation,
                 shape (num_envs, smpl_num_future_frames * 6)
         """
-        smpl_pose = self.motion_lib.get_smpl_pose(
-            self.smpl_future_motion_ids, self.smpl_future_time_steps
+        return self._relative_root_orientation_6d(
+            self.smpl_root_quat_w_multi_future, quat_inv(self.anchor_heading_quat)
         )
-        root_quat = torch_transform.angle_axis_to_quaternion(smpl_pose[..., :3]).view(-1, 4)
-        if self.motion_lib.smpl_y_up:
-            root_quat = self.smpl_root_ytoz_up(root_quat)
-        root_quat = rotations.remove_smpl_base_rot(root_quat, w_last=False)
-        root_rot_dif = quat_mul(
-            quat_inv(
-                self.anchor_heading_quat.view(self.num_envs, 1, 4).expand(
-                    -1, self.smpl_num_future_frames, -1
-                )
-            ),
-            root_quat.view(self.num_envs, self.smpl_num_future_frames, 4),
-        )
-        mat = matrix_from_quat(root_rot_dif)
-        return mat[..., :2].reshape(mat.shape[0], -1)
 
     @property
     def smpl_pose_multi_future(self) -> torch.Tensor:
@@ -1915,6 +1886,15 @@ class TrackingCommand(CommandTerm):
         """
         return torch_transform.get_heading_q(self.robot_anchor_quat_w)
 
+    @staticmethod
+    def _relative_root_orientation_6d(
+        ref_root_quat: torch.Tensor, inverse_anchor_quat: torch.Tensor
+    ) -> torch.Tensor:
+        """Express the future root orientations in a shared anchor frame."""
+        root_rot_dif = quat_mul(inverse_anchor_quat[:, None, :].expand_as(ref_root_quat), ref_root_quat)
+        mat = matrix_from_quat(root_rot_dif)
+        return mat[..., :2].reshape(mat.shape[0], -1)
+
     # @property
     # def body_quat_dif_l(self) -> torch.Tensor:
     #     body_quat_dif_w = self.body_quat_dif_w
@@ -1965,17 +1945,10 @@ class TrackingCommand(CommandTerm):
         ref_root_quat = self.motion_lib.get_root_quat_w(
             self.future_motion_ids, self.future_time_steps
         )
-        root_rot_dif = quat_mul(
-            quat_inv(
-                self.robot_anchor_quat_w.view(self.num_envs, 1, 4).repeat(
-                    1, self.num_future_frames, 1
-                )
-            ),
+        return self._relative_root_orientation_6d(
             ref_root_quat.view(self.num_envs, self.num_future_frames, 4),
+            quat_inv(self.robot_anchor_quat_w),
         )
-        mat = matrix_from_quat(root_rot_dif)
-        root_rot_dif_l_mat = mat[..., :2].reshape(mat.shape[0], -1)
-        return root_rot_dif_l_mat
 
     @property
     def root_rot_dif_heading_multi_future(self) -> torch.Tensor:
@@ -1993,18 +1966,10 @@ class TrackingCommand(CommandTerm):
         ref_root_quat = self.motion_lib.get_root_quat_w(
             self.future_motion_ids, self.future_time_steps
         )
-        # Use only the heading (yaw) of the robot orientation for canonicalization
-        root_rot_dif = quat_mul(
-            quat_inv(
-                self.anchor_heading_quat.view(self.num_envs, 1, 4).expand(
-                    -1, self.num_future_frames, -1
-                )
-            ),
+        return self._relative_root_orientation_6d(
             ref_root_quat.view(self.num_envs, self.num_future_frames, 4),
+            quat_inv(self.anchor_heading_quat),
         )
-        mat = matrix_from_quat(root_rot_dif)
-        root_rot_dif_heading_mat = mat[..., :2].reshape(mat.shape[0], -1)
-        return root_rot_dif_heading_mat
 
     @property
     def root_rot_dif_refheading_multi_future(self) -> torch.Tensor:
@@ -2316,7 +2281,7 @@ class TrackingCommand(CommandTerm):
 
     @property
     def robot_body_quat_w(self) -> torch.Tensor:
-        return asset_tensor(self.robot, "body_quat_w")[:, self.body_indexes]
+        return asset_tensor(self.robot, "body_quat_w", index=(slice(None), self.body_indexes))
 
     @property
     def robot_body_lin_vel_w(self) -> torch.Tensor:
@@ -2359,7 +2324,7 @@ class TrackingCommand(CommandTerm):
             if self.ref_motion_root_rotation_noise is not None:
                 ref_root_quat = quat_mul(ref_root_quat, self.ref_motion_root_rotation_noise)
             return ref_root_quat
-        return asset_tensor(self.robot, "body_quat_w")[:, self.robot_anchor_body_index]
+        return asset_tensor(self.robot, "body_quat_w", index=(slice(None), self.robot_anchor_body_index))
 
     @property
     def robot_anchor_lin_vel_w(self) -> torch.Tensor:
@@ -2377,19 +2342,19 @@ class TrackingCommand(CommandTerm):
 
     @property
     def robot_vr_3point_quat_w(self) -> torch.Tensor:
-        return asset_tensor(self.robot, "body_quat_w")[:, self.vr_3point_body_indices]
+        return asset_tensor(self.robot, "body_quat_w", index=(slice(None), self.vr_3point_body_indices))
 
     @property
     def robot_reward_point_body_pos_w(self) -> torch.Tensor:
         return asset_tensor(self.robot, "body_pos_w")[:, self.reward_point_body_indices] + quat_apply(
-            asset_tensor(self.robot, "body_quat_w")[:, self.reward_point_body_indices],
+            asset_tensor(self.robot, "body_quat_w", index=(slice(None), self.reward_point_body_indices)),
             self.reward_point_body_offsets,
         )
 
     @property
     def robot_vr_3point_pos_w(self) -> torch.Tensor:
         return asset_tensor(self.robot, "body_pos_w")[:, self.vr_3point_body_indices] + quat_apply(
-            asset_tensor(self.robot, "body_quat_w")[:, self.vr_3point_body_indices], self.vr_3point_body_offsets
+            self.robot_vr_3point_quat_w, self.vr_3point_body_offsets
         )
 
     @property

@@ -21,7 +21,7 @@ def get_linear_jacobian(asset, body_name, joint_names, point_offset=None):
     linear = full[:, row, :3, columns].clone()
     if point_offset is not None:
         local = torch.as_tensor(point_offset, device=full.device, dtype=full.dtype).expand(full.shape[0], 3)
-        offset = quat_apply(asset_tensor(asset, "body_quat_w")[:, body], local)
+        offset = quat_apply(asset_tensor(asset, "body_quat_w", index=(slice(None), body)), local)
         angular = full[:, row, 3:6, columns]
         linear += torch.cross(angular.transpose(1, 2), offset[:, None, :].expand(-1, len(columns), -1), dim=-1).transpose(1, 2)
     return linear

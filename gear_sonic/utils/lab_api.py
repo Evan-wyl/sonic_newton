@@ -17,13 +17,15 @@ def as_torch(value):
     return value.torch if hasattr(value, "torch") else value
 
 
-def asset_tensor(asset, field):
+def asset_tensor(asset, field, *, index=None):
     """Read public Lab data, exposing quaternions to SONIC in WXYZ order.
 
-    Non-quaternion tensors retain the public buffer view. Quaternion conversion
-    creates a task-side value; write rotations through the explicit pose helpers.
+    When given, apply a tensor index before converting quaternion components.
+    Non-quaternion reads without an index retain the public buffer view.
     """
     value = as_torch(getattr(asset.data, field))
+    if index is not None:
+        value = value[index]
     if value is not None and "quat" in field:
         return xyzw_to_wxyz(value)
     return value

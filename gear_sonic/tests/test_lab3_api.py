@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 import warp as wp
@@ -56,6 +57,20 @@ class TestLab3Boundary(unittest.TestCase):
         values[1, 0] = 2.5
         self.assertEqual(proxy.torch[1, 0].item(), 2.5)
         self.assertEqual(proxy.torch[0, 0].item(), 0)
+
+    def test_indexed_quaternion_read_converts_only_selected_bodies(self):
+        raw = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        proxy = ProxyArray(wp.from_torch(raw, dtype=wp.quatf))
+        asset = SimpleNamespace(data=SimpleNamespace(body_quat_w=proxy))
+        index = (slice(None), 1)
+        with patch.object(api, "xyzw_to_wxyz", wraps=m.xyzw_to_wxyz) as reorder:
+            result = api.asset_tensor(asset, "body_quat_w", index=index)
+        torch.testing.assert_close(reorder.call_args.args[0], raw[index])
+        torch.testing.assert_close(result, raw[:, 1, [3, 0, 1, 2]])
+
+        raw[0, 1] = torch.tensor([0.1, 0.2, 0.3, 0.4])
+        updated = api.asset_tensor(asset, "body_quat_w", index=index)
+        torch.testing.assert_close(updated[0], torch.tensor([0.4, 0.1, 0.2, 0.3]))
 
     def test_partial_reset_round_trip_and_no_input_mutation(self):
         # This in-memory asset honors Lab's real signatures, selected-row writes,
