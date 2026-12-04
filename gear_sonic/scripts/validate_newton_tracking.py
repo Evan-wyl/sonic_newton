@@ -199,10 +199,8 @@ def main():
         key: float(key == args.encoder) for key in ("g1", "teleop", "smpl")
     }
     # Keep all unrelated randomization off so the CoM event can be checked in isolation.
-    if args.validate_com_randomization:
-        config.manager_env.config.enable_com_randomization = True
-        if config.manager_env.events.get("base_com") is None:
-            raise ValueError("The selected configuration has no base_com event to validate.")
+    if args.validate_com_randomization and config.manager_env.events.get("base_com") is None:
+        raise ValueError("The selected configuration has no base_com event to validate.")
     disabled_events = [key for key in config.manager_env.events
                        if not key.startswith("_") and not (args.validate_com_randomization and key == "base_com")]
     for key in disabled_events:

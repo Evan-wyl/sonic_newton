@@ -32,6 +32,8 @@ critic_prop_history_length: 10
 critic_actions_history_length: 10
 
 manager_env:
+  events:
+    base_com: null
   rewards:
     feet_acc:
       weight: -2.5e-6

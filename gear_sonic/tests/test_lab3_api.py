@@ -120,19 +120,31 @@ class TestLab3Boundary(unittest.TestCase):
         register_rl_resolvers()
         config_dir = str(Path(__file__).resolve().parents[1] / "config")
         for exp in ["sonic_release", "sonic_v1_1", "sonic_bones_seed", "sonic_h2"]:
-            with self.subTest(exp=exp), initialize_config_dir(config_dir=config_dir):
+            with self.subTest(exp=exp), initialize_config_dir(config_dir=config_dir, version_base=None):
                 cfg = compose(config_name="base", overrides=[f"+exp=manager/universal_token/all_modes/{exp}"])
                 self.assertEqual(cfg.base_dir, "logs_rl_newton")
                 self.assertEqual(cfg.manager_env._target_, "gear_sonic.envs.manager_env.modular_tracking_env_cfg.ModularTrackingEnvCfg")
                 self.assertTrue(cfg.algo.config.actor._target_.startswith("gear_sonic."))
                 self.assertIn("motion", cfg.manager_env.commands)
                 self.assertIn("gravity_dir", cfg.manager_env.observations.policy)
-                self.assertIn("base_com", cfg.manager_env.events)
+                base_com = cfg.manager_env.events.get("base_com")
+                if exp in ("sonic_release", "sonic_v1_1"):
+                    self.assertEqual(base_com.mode, "startup")
+                    self.assertEqual(base_com.params.asset_cfg.body_names, "torso_link")
+                else:
+                    self.assertIsNone(base_com)
                 self.assertIn("_target_", cfg.manager_env.actions)
                 self.assertIn("_target_", cfg.manager_env.commands)
                 self.assertIn("_target_", cfg.manager_env.rewards)
                 self.assertIn("_target_", cfg.manager_env.terminations)
                 self.assertIn("g1_recon", cfg.algo.config.actor.backbone.aux_loss_func)
+
+        with initialize_config_dir(config_dir=config_dir, version_base=None):
+            cfg = compose(config_name="base", overrides=[
+                "+exp=manager/universal_token/all_modes/sonic_v1_1",
+                "manager_env.events.base_com=null",
+            ])
+        self.assertIsNone(cfg.manager_env.events.base_com)
 
     def test_v1_1_policy_input_contract(self):
         from hydra import compose, initialize_config_dir

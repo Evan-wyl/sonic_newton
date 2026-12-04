@@ -54,7 +54,7 @@ class TrainingValidationTests(unittest.TestCase):
         buffer.zero_()
         self.assertEqual(saved["metric"], [1., 2.])
 
-    def test_full_resume_preserves_adam_scheduler_and_group_lrs(self):
+    def test_full_resume_restores_adam_and_scheduler_and_applies_checkpoint_lr(self):
         def make_trainer():
             trainer = object.__new__(TRLPPOTrainer)
             trainer.model = SimpleNamespace(policy=torch.nn.Linear(2, 1), value_model=torch.nn.Linear(2, 1))
@@ -89,7 +89,7 @@ class TrainingValidationTests(unittest.TestCase):
             restored.load_checkpoint(path, resume=True)
         self.assertEqual(restored.state.global_step, 7)
         self.assertEqual(restored.state.tot_timesteps, 448)
-        self.assertEqual([g["lr"] for g in restored.optimizer.param_groups], [.001, .002])
+        self.assertEqual([g["lr"] for g in restored.optimizer.param_groups], [.001, .001])
         self.assertEqual(restored.lr_scheduler.state_dict(), original.lr_scheduler.state_dict())
         self.assertEqual(restored.restored_env, {"marker": 123})
         for key, value in original.optimizer.state_dict()["state"].items():

@@ -1002,9 +1002,7 @@ class ModularTrackingEnvCfg(ManagerBasedRLEnvCfg):
             cache_dir=config.get("asset_cache_dir", "outputs_newton/asset_cache"),
         )
         self.scene.robot.prim_path = "{ENV_REGEX_NS}/Robot"
-        if not config.get("enable_com_randomization", False):
-            self.events.base_com = None
-        elif self.events.base_com is not None and self.events.base_com.mode != "startup":
+        if self.events.base_com is not None and self.events.base_com.mode != "startup":
             raise ValueError("Newton CoM randomization is validated only as a startup event.")
         self.actions.joint_pos.scale = robot_mapping[config["robot"].get("type", "g1")][
             "action_scale"

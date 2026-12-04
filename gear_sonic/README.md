@@ -77,7 +77,7 @@ For SONIC v1.1, pass `--experiment sonic_v1_1`. The validator checks the heading
 
 The default MJWarp per environment constraint capacity, `njmax`, is 1024. The previous value of 512 overflowed when a large run needed more than 532 constraint rows. You can override it with `manager_env.config.mjwarp_njmax=<value>`; larger values use more GPU memory. Restart the training process after changing it; an active solver does not update automatically.
 
-Short training uses `+exp=manager/newton_short_train`. A run with four environments and three updates was saved and resumed for two more updates. Actor and critic parameters changed, and Adam and scheduler state continued correctly. See the [step 5 report](../migration_baselines/step5/README.md) for configuration, commands, checkpoint paths, and numerical limits.
+With `resume=true`, set `algo.config.num_learning_iterations` to the target cumulative PPO iteration count. For example, to run two more iterations from a checkpoint at iteration three, set it to five. After restoring the optimizer, the trainer applies the checkpoint's `args.learning_rate` to every parameter group when that value is available. A historical four-environment run completed three updates and resumed for two more updates. See the [step 5 report](../migration_baselines/step5/README.md) for the original configuration and results.
 
 Run the entry points from the repository root:
 

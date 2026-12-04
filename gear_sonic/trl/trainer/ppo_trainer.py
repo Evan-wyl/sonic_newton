@@ -1682,9 +1682,7 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
         model.train()
 
         # trainer state initialization
-        # num_total_batches is the number of iterations in this invocation.
-        # On resume, DefaultFlowCallback must compare against an absolute end.
-        self.state.max_steps = self.state.global_step + args.num_total_batches
+        self.state.max_steps = args.num_total_batches
         self.state.num_train_epochs = args.total_episodes / self.train_dataset_len
         # Compute absolute values for logging, eval, and save if given as ratio
         if args.logging_steps is not None:
@@ -2230,8 +2228,8 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
                 # Update learning rate if available
                 if "args" in checkpoint and hasattr(checkpoint["args"], "learning_rate"):
                     self.args.learning_rate = checkpoint["args"].learning_rate
-                    # Optimizer state already restores each parameter group's
-                    # LR. Actor and critic deliberately use different values.
+                    for param_group in self.optimizer.param_groups:
+                        param_group["lr"] = self.args.learning_rate
 
             # Load learning rate scheduler state
             if (

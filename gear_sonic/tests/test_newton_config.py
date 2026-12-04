@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
-from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
+from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonShapeCfg
 from isaaclab_newton.sim.schemas import NewtonArticulationCfg
 
 from gear_sonic.envs.manager_env.robots.g1 import G1_CYLINDER_MODEL_12_DEX_CFG
@@ -19,6 +19,11 @@ class NewtonConfigurationTests(unittest.TestCase):
         self.assertIsInstance(cfg.physics, NewtonCfg)
         self.assertIsInstance(cfg.physics.solver_cfg, MJWarpSolverCfg)
         self.assertEqual(cfg.physics.num_substeps, 2)
+
+    def test_contact_shape_uses_isaac_lab_defaults(self):
+        shape = make_newton_simulation(device="cpu").physics.default_shape_cfg
+        defaults = NewtonShapeCfg()
+        self.assertEqual((shape.ke, shape.kd, shape.margin), (defaults.ke, defaults.kd, defaults.margin))
 
     def test_asset_conversion_does_not_mutate_source(self):
         original = G1_CYLINDER_MODEL_12_DEX_CFG

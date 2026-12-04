@@ -38,7 +38,6 @@ manager_env:
     feet_acc:
       weight: -2.5e-6
   config:
-    enable_com_randomization: true
     robot:
       type: g1_model_12_dex
     terrain_type: trimesh
